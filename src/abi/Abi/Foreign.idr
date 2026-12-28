@@ -1,16 +1,13 @@
 ||| SPDX-License-Identifier: MPL-2.0
 ||| Foreign Function Interface Declarations for INTSOC_TRANSACTOR
 |||
-||| This module declares all C-compatible functions that will be
-||| implemented in the Zig FFI layer.
-|||
-||| All functions are declared here with type signatures and safety proofs.
-||| Implementations live in ffi/zig/
+||| Raw FFI calls into libintsoc_transactor and their wrappers. The Zig side is
+||| ffi/zig/src/main.zig. Nothing here has been linked against it or run.
 
-module IntsocTransactor.ABI.Foreign
+module Abi.Foreign
 
-import IntsocTransactor.ABI.Types
-import IntsocTransactor.ABI.Layout
+import Abi.Types
+import Abi.Layout
 
 %default total
 
@@ -18,46 +15,48 @@ import IntsocTransactor.ABI.Layout
 -- Library Lifecycle
 --------------------------------------------------------------------------------
 
-||| Initialize the library
-||| Returns a handle to the library instance, or Nothing on failure
+||| Initialize the library (Zig: returns ?*Handle, null on failure)
 export
 %foreign "C:intsoc_transactor_init, libintsoc_transactor"
 prim__init : PrimIO Bits64
 
-||| Safe wrapper for library initialization
+||| Wrapper for library initialization: Nothing on a null pointer
 export
 init : IO (Maybe Handle)
 init = do
   ptr <- primIO prim__init
   pure (createHandle ptr)
 
-||| Clean up library resources
+||| Clean up library resources (Zig: accepts null)
 export
 %foreign "C:intsoc_transactor_free, libintsoc_transactor"
 prim__free : Bits64 -> PrimIO ()
 
-||| Safe wrapper for cleanup
+||| Wrapper for cleanup
 export
 free : Handle -> IO ()
-free h = primIO (prim__free (handlePtr h))
+free h = primIO (prim__free h.ptr)
 
 --------------------------------------------------------------------------------
 -- Core Operations
 --------------------------------------------------------------------------------
 
-||| Example operation: process data
+||| Example operation: process data. The Zig side returns `Result` as a c_int
+||| code (0 = ok): see Abi.Types.resultCode.
 export
 %foreign "C:intsoc_transactor_process, libintsoc_transactor"
 prim__process : Bits64 -> Bits32 -> PrimIO Bits32
 
-||| Safe wrapper with error handling
+||| Wrapper. Right () on code 0; Left on any other known code; an unknown code
+||| is reported as Error_.
 export
-process : Handle -> Bits32 -> IO (Either Result Bits32)
+process : Handle -> Bits32 -> IO (Either Result ())
 process h input = do
-  result <- primIO (prim__process (handlePtr h) input)
-  pure $ case result of
-    0 => Left Error
-    n => Right n
+  code <- primIO (prim__process h.ptr input)
+  pure $ case fromCode code of
+    Just Ok => Right ()
+    Just r  => Left r
+    Nothing => Left Error_
 
 --------------------------------------------------------------------------------
 -- String Operations
@@ -78,11 +77,12 @@ export
 %foreign "C:intsoc_transactor_get_string, libintsoc_transactor"
 prim__getResult : Bits64 -> PrimIO Bits64
 
-||| Safe string getter
+||| String getter: Nothing on a null pointer, otherwise the string is read and
+||| then the C string is freed
 export
 getString : Handle -> IO (Maybe String)
 getString h = do
-  ptr <- primIO (prim__getResult (handlePtr h))
+  ptr <- primIO (prim__getResult h.ptr)
   if ptr == 0
     then pure Nothing
     else do
@@ -99,23 +99,16 @@ export
 %foreign "C:intsoc_transactor_process_array, libintsoc_transactor"
 prim__processArray : Bits64 -> Bits64 -> Bits32 -> PrimIO Bits32
 
-||| Safe array processor
+||| Array processor wrapper. The buffer address and length are passed through
+||| unchecked. An unknown code is reported as Error_.
 export
 processArray : Handle -> (buffer : Bits64) -> (len : Bits32) -> IO (Either Result ())
 processArray h buf len = do
-  result <- primIO (prim__processArray (handlePtr h) buf len)
-  pure $ case resultFromInt result of
+  code <- primIO (prim__processArray h.ptr buf len)
+  pure $ case fromCode code of
     Just Ok => Right ()
-    Just err => Left err
-    Nothing => Left Error
-  where
-    resultFromInt : Bits32 -> Maybe Result
-    resultFromInt 0 = Just Ok
-    resultFromInt 1 = Just Error
-    resultFromInt 2 = Just InvalidParam
-    resultFromInt 3 = Just OutOfMemory
-    resultFromInt 4 = Just NullPointer
-    resultFromInt _ = Nothing
+    Just r  => Left r
+    Nothing => Left Error_
 
 --------------------------------------------------------------------------------
 -- Error Handling
@@ -139,10 +132,12 @@ lastError = do
 export
 errorDescription : Result -> String
 errorDescription Ok = "Success"
-errorDescription Error = "Generic error"
+errorDescription Error_ = "Generic error"
 errorDescription InvalidParam = "Invalid parameter"
 errorDescription OutOfMemory = "Out of memory"
 errorDescription NullPointer = "Null pointer"
+errorDescription ParseFailed = "Parse failed"
+errorDescription ValidationFailed = "Validation failed"
 
 --------------------------------------------------------------------------------
 -- Version Information
@@ -181,24 +176,11 @@ public export
 Callback : Type
 Callback = Bits64 -> Bits32 -> Bits32
 
-||| Register a callback
+||| Register a callback. There is no wrapper: a `Callback` cannot be converted
+||| to the `AnyPtr` that this binding takes.
 export
 %foreign "C:intsoc_transactor_register_callback, libintsoc_transactor"
 prim__registerCallback : Bits64 -> AnyPtr -> PrimIO Bits32
-
-||| Safe callback registration
-export
-registerCallback : Handle -> Callback -> IO (Either Result ())
-registerCallback h cb = do
-  result <- primIO (prim__registerCallback (handlePtr h) (cast cb))
-  pure $ case resultFromInt result of
-    Just Ok => Right ()
-    Just err => Left err
-    Nothing => Left Error
-  where
-    resultFromInt : Bits32 -> Maybe Result
-    resultFromInt 0 = Just Ok
-    resultFromInt _ = Just Error
 
 --------------------------------------------------------------------------------
 -- Utility Functions
@@ -213,5 +195,5 @@ prim__isInitialized : Bits64 -> PrimIO Bits32
 export
 isInitialized : Handle -> IO Bool
 isInitialized h = do
-  result <- primIO (prim__isInitialized (handlePtr h))
-  pure (result /= 0)
+  flag <- primIO (prim__isInitialized h.ptr)
+  pure (flag /= 0)
